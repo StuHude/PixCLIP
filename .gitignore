@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.DS_Store
+eval_cache/
+outputs/
+logs/
+data/
+*.log
+*.out
+*.err
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.npy
