@@ -72,7 +72,37 @@ def iter_dam_entries(ann_obj):
                 yield it
 
 
-def build_coco_global(coco_root: Path, out_jsonl: Path) -> int:
+def collect_eval_coco_ids(data_root: Path) -> set:
+    """Collect COCO image IDs belonging to evaluation splits so training stays strictly leak-free."""
+    excl = set()
+    karpathy = data_root / "coco" / "dataset_coco.json"
+    if karpathy.exists():
+        for im in json.load(open(karpathy, encoding="utf-8")).get("images", []):
+            if im.get("split") in ("val", "test"):
+                excl.add(int(im["cocoid"]))
+    val_inst = data_root / "coco" / "annotations" / "instances_val2017.json"
+    if val_inst.exists():
+        for im in json.load(open(val_inst, encoding="utf-8")).get("images", []):
+            excl.add(int(im["id"]))
+    rec_dir = data_root / "rec"
+    if rec_dir.exists():
+        for jf in sorted(rec_dir.glob("refcoco*.jsonl")):
+            with open(jf, encoding="utf-8") as f:
+                for line in f:
+                    rec = json.loads(line)
+                    if "image_id" in rec:
+                        excl.add(int(rec["image_id"]))
+    sg = data_root / "sharegpt4v" / "share-captioner_coco_lcs_sam_1246k_1107.json"
+    if sg.exists():
+        for item in json.load(open(sg, encoding="utf-8"))[:1000]:
+            cid = extract_coco_id(item.get("image", ""))
+            if cid is not None:
+                excl.add(cid)
+    return excl
+
+
+def build_coco_global(coco_root: Path, out_jsonl: Path, exclude_ids: set = None) -> int:
+    exclude_ids = exclude_ids or set()
     cap_json = coco_root / "annotations" / "captions_train2017.json"
     img_dir = coco_root / "train2017"
     if not cap_json.exists():
@@ -89,6 +119,8 @@ def build_coco_global(coco_root: Path, out_jsonl: Path) -> int:
     n = 0
     with open(out_jsonl, "w", encoding="utf-8") as f:
         for img_id, caps in by_img.items():
+            if int(img_id) in exclude_ids:
+                continue
             ip = img_dir / id_to_file[img_id]
             if not ip.exists():
                 continue
@@ -104,7 +136,8 @@ def build_coco_global(coco_root: Path, out_jsonl: Path) -> int:
     return n
 
 
-def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_inst: int = 80000, seed: int = 42) -> int:
+def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_inst: int = 80000, seed: int = 42, exclude_ids: set = None) -> int:
+    exclude_ids = exclude_ids or set()
     rng = random.Random(seed)
     records = []
     img_dir = coco_root / "train2017"
@@ -117,6 +150,8 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
         img_map = {im["id"]: im["file_name"] for im in coco.loadImgs(coco.getImgIds())}
         coco_buf = []
         for ann in coco.loadAnns(coco.getAnnIds(iscrowd=False)):
+            if int(ann["image_id"]) in exclude_ids:
+                continue
             if ann.get("area", 0) < 256 or not ann.get("segmentation"):
                 continue
             ip = img_dir / img_map[ann["image_id"]]
@@ -136,7 +171,7 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
 
     # 2. Native DAM (nvidia/describe-anything-dataset) COCO-backed subsets (LVIS, PACO, COCOStuff)
     coco_dam_specs = [
-        ("dam_lvis", dam_root / "LVIS" / "annotations.json", 160000),
+        ("dam_lvis", dam_root / "LVIS" / "annotations.json", 180000),
         ("dam_paco", dam_root / "PACO" / "annotations.json", 75000),
         ("dam_cocostuff", dam_root / "COCOStuff" / "annotations.json", 35000),
     ]
@@ -147,7 +182,7 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
         buf = []
         for it in iter_dam_entries(d):
             cid = extract_coco_id(it.get("image", ""))
-            if cid is None:
+            if cid is None or cid in exclude_ids:
                 continue
             ip = img_dir / f"{cid:012d}.jpg"
             if not ip.exists():
@@ -254,8 +289,11 @@ def main():
     data_root = Path(args.data_root)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    build_coco_global(data_root / "coco", out_dir / "train_global.jsonl")
-    build_regions(data_root / "coco", data_root / "dam", out_dir / "train_regions.jsonl")
+    exclude_ids = collect_eval_coco_ids(data_root)
+    if exclude_ids:
+        print(f"[FILTER] Excluding {len(exclude_ids)} COCO eval image IDs from training manifests")
+    build_coco_global(data_root / "coco", out_dir / "train_global.jsonl", exclude_ids=exclude_ids)
+    build_regions(data_root / "coco", data_root / "dam", out_dir / "train_regions.jsonl", exclude_ids=exclude_ids)
 
 
 if __name__ == "__main__":

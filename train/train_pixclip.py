@@ -15,6 +15,9 @@ Implements the PixCLIP three-branch alignment objective:
      (I, M_1), applies mask-guided Average Pooling (RoI pooling) over patches
      with overlap |M cap P| / |P| > rho followed by the visual projection head
      to obtain f'_v, and aligns f'_v with the masked visual embedding f_v.
+
+Supports both the default 8-epoch training recipe and an optional `--fast-mode`
+for rapid low-compute fine-tuning.
 """
 import argparse
 import io
@@ -46,45 +49,71 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageFile
 from pycocotools import mask as mask_util
+from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.data.distributed import DistributedSampler
-from torchvision import transforms
 
 from xiaoclip import create_model
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = None
 
-PIXEL_MEAN = (0.48145466, 0.4578275, 0.40821073)
-PIXEL_STD = (0.26862954, 0.26130258, 0.27577711)
+PIXEL_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32).reshape(3, 1, 1)
+PIXEL_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32).reshape(3, 1, 1)
 ALPHA_NORM_ONE = (1.0 - 0.5) / 0.26
 
 
-class TarCache:
-    def __init__(self, max_open: int = 24):
+class FastTarReader:
+    """O(1) pread reader when tar_offset/tar_size are indexed; falls back to tarfile."""
+    def __init__(self, max_open: int = 48):
         self.max_open = max_open
-        self.cache = {}
+        self.fds = {}
+        self.tars = {}
 
-    def read_bytes(self, tar_path: str, member_name: str) -> bytes:
-        tf = self.cache.get(tar_path)
+    def read_bytes(self, rec: dict) -> bytes:
+        tp = rec["tar_path"]
+        if "tar_offset" in rec and "tar_size" in rec:
+            fd = self.fds.get(tp)
+            if fd is None:
+                if len(self.fds) >= self.max_open:
+                    old_k, old_fd = next(iter(self.fds.items()))
+                    try:
+                        os.close(old_fd)
+                    except Exception:
+                        pass
+                    del self.fds[old_k]
+                fd = os.open(tp, os.O_RDONLY)
+                self.fds[tp] = fd
+            return os.pread(fd, int(rec["tar_size"]), int(rec["tar_offset"]))
+        tf = self.tars.get(tp)
         if tf is None:
-            if len(self.cache) >= self.max_open:
-                old_k, old_tf = next(iter(self.cache.items()))
+            if len(self.tars) >= self.max_open:
+                old_k, old_tf = next(iter(self.tars.items()))
                 try:
                     old_tf.close()
                 except Exception:
                     pass
-                del self.cache[old_k]
-            tf = tarfile.open(tar_path, "r")
-            self.cache[tar_path] = tf
-        return tf.extractfile(member_name).read()
+                del self.tars[old_k]
+            tf = tarfile.open(tp, "r")
+            self.tars[tp] = tf
+        return tf.extractfile(rec["tar_member"]).read()
 
 
-def load_rgb(rec: dict, tar_cache: TarCache) -> Image.Image:
-    if "tar_path" in rec and "tar_member" in rec:
-        raw = tar_cache.read_bytes(rec["tar_path"], rec["tar_member"])
-        return Image.open(io.BytesIO(raw)).convert("RGB")
-    return Image.open(rec["image_path"]).convert("RGB")
+def load_rgb_np(rec: dict, tar_reader: FastTarReader) -> np.ndarray:
+    if rec.get("tar_path") and rec.get("tar_member"):
+        raw = tar_reader.read_bytes(rec)
+    else:
+        with open(rec["image_path"], "rb") as f:
+            raw = f.read()
+    img = Image.open(io.BytesIO(raw))
+    if len(raw) > 250_000:
+        try:
+            img.draft("RGB", (640, 640))
+        except Exception:
+            pass
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return np.asarray(img)
 
 
 def decode_mask(mask_obj, h: int, w: int) -> np.ndarray:
@@ -113,61 +142,64 @@ def decode_mask(mask_obj, h: int, w: int) -> np.ndarray:
     return np.ones((h, w), dtype=np.uint8)
 
 
-def masked_square_crop(image_np: np.ndarray, bi_mask: np.ndarray, scale: float = 1.5, pad_val: int = 255):
+def rgb_uint8_to_tensor(img_224: np.ndarray) -> torch.Tensor:
+    t = img_224.transpose(2, 0, 1).astype(np.float32)
+    t *= (1.0 / 255.0)
+    t -= PIXEL_MEAN
+    t /= PIXEL_STD
+    return torch.from_numpy(t)
+
+
+def masked_square_crop_resized(
+    img_np: np.ndarray,
+    bi_mask: np.ndarray,
+    img_size: int = 224,
+    scale: float = 1.5,
+    pad_val: int = 255,
+):
     """Tightly crops a square region enclosing the mask for Fine-Grained Cropping Alignment (L_FC)."""
-    ys, xs = np.nonzero(bi_mask)
-    if len(ys) == 0:
-        return image_np, bi_mask
-    h, w = image_np.shape[:2]
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    mh, mw = bi_mask.shape[:2]
+    ih, iw = img_np.shape[:2]
+    x0, y0, bw, bh = cv2.boundingRect(bi_mask)
+    if bw <= 0 or bh <= 0:
+        im_r = cv2.resize(img_np, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+        m_r = cv2.resize(bi_mask * 255, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+        return im_r, m_r
+
     side = float(max(bh, bw))
-    cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    cx, cy = x0 + 0.5 * bw, y0 + 0.5 * bh
     half = 0.5 * scale * side
-    wx0, wx1 = int(math.floor(cx - half)), int(math.ceil(cx + half))
-    wy0, wy1 = int(math.floor(cy - half)), int(math.ceil(cy + half))
-    cw, ch = max(1, wx1 - wx0), max(1, wy1 - wy0)
-    out_img = np.full((ch, cw, 3), pad_val, dtype=np.uint8)
-    out_m = np.zeros((ch, cw), dtype=np.uint8)
-    sx0, sx1 = max(0, wx0), min(w, wx1)
-    sy0, sy1 = max(0, wy0), min(h, wy1)
+    wx0, wx1 = cx - half, cx + half
+    wy0, wy1 = cy - half, cy + half
+    win_side = max(1.0, wx1 - wx0)
+
+    sx0, sx1 = max(0, int(math.floor(wx0))), min(mw, int(math.ceil(wx1)))
+    sy0, sy1 = max(0, int(math.floor(wy0))), min(mh, int(math.ceil(wy1)))
+
+    out_img = np.full((img_size, img_size, 3), pad_val, dtype=np.uint8)
+    out_m = np.zeros((img_size, img_size), dtype=np.uint8)
+
     if sx1 > sx0 and sy1 > sy0:
-        dx0, dy0 = sx0 - wx0, sy0 - wy0
-        out_img[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = image_np[sy0:sy1, sx0:sx1]
-        out_m[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = bi_mask[sy0:sy1, sx0:sx1]
+        dx0 = max(0, int(round((sx0 - wx0) / win_side * img_size)))
+        dx1 = min(img_size, int(round((sx1 - wx0) / win_side * img_size)))
+        dy0 = max(0, int(round((sy0 - wy0) / win_side * img_size)))
+        dy1 = min(img_size, int(round((sy1 - wy0) / win_side * img_size)))
+        tw, th = dx1 - dx0, dy1 - dy0
+        if tw > 0 and th > 0:
+            ix0 = max(0, min(iw - 1, int(round(sx0 * iw / mw))))
+            ix1 = max(ix0 + 1, min(iw, int(round(sx1 * iw / mw))))
+            iy0 = max(0, min(ih - 1, int(round(sy0 * ih / mh))))
+            iy1 = max(iy0 + 1, min(ih, int(round(sy1 * ih / mh))))
+            out_img[dy0:dy1, dx0:dx1] = cv2.resize(img_np[iy0:iy1, ix0:ix1], (tw, th), interpolation=cv2.INTER_LINEAR)
+            out_m[dy0:dy1, dx0:dx1] = cv2.resize(bi_mask[sy0:sy1, sx0:sx1] * 255, (tw, th), interpolation=cv2.INTER_LINEAR)
     return out_img, out_m
-
-
-def build_transforms(img_size: int = 224):
-    img_tf = transforms.Compose([
-        transforms.Resize((img_size, img_size), interpolation=transforms.InterpolationMode.BICUBIC),
-        transforms.ToTensor(),
-        transforms.Normalize(PIXEL_MEAN, PIXEL_STD),
-    ])
-    img_tf_np = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Resize((img_size, img_size), interpolation=transforms.InterpolationMode.BICUBIC),
-        transforms.Normalize(PIXEL_MEAN, PIXEL_STD),
-    ])
-    raw_mask_tf = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Resize((img_size, img_size), interpolation=transforms.InterpolationMode.BILINEAR),
-    ])
-    mask_tf = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Resize((img_size, img_size)),
-        transforms.Normalize(0.5, 0.26),
-    ])
-    return img_tf, img_tf_np, raw_mask_tf, mask_tf
 
 
 class GlobalImageDataset(Dataset):
     """Whole-image (all-1 mask) dataset for preserving global alignment in L_CL."""
     def __init__(self, manifest_path, long_txt_prefix, short_txt_prefix, img_size: int = 224):
         self.img_size = img_size
-        self.img_tf, _, _, _ = build_transforms(img_size)
-        self.records = [json.loads(l) for l in open(manifest_path, encoding="utf-8")]
+        raw_records = [json.loads(l) for l in open(manifest_path, encoding="utf-8")]
         txts_l = json.load(open(f"{long_txt_prefix}.texts.json", encoding="utf-8"))
         self.long_map = {t: i for i, t in enumerate(txts_l)}
         self.long_feats = np.load(f"{long_txt_prefix}.npy", mmap_mode="r")
@@ -176,43 +208,48 @@ class GlobalImageDataset(Dataset):
         self.short_map = {t: i for i, t in enumerate(txts_s)}
         self.short_feats = np.load(f"{short_txt_prefix}.npy", mmap_mode="r")
 
-        self.valid_idxs = []
-        for i, rec in enumerate(self.records):
+        self.records = []
+        for rec in raw_records:
             lc = (rec.get("long_caption") or "").strip()
-            scs = [c.strip() for c in (rec.get("short_captions") or []) if c and c.strip()]
-            if (lc and lc in self.long_map) or any(c in self.short_map for c in scs):
-                self.valid_idxs.append(i)
-        self.tar_cache = None
+            scs = [c.strip() for c in (rec.get("short_captions") or []) if c and c.strip() in self.short_map]
+            has_l = bool(lc and lc in self.long_map)
+            if has_l or scs:
+                rec["_lc_idx"] = self.long_map[lc] if has_l else -1
+                rec["_sc_idxs"] = [self.short_map[c] for c in scs]
+                self.records.append(rec)
+        self.tar_reader = None
 
     def __len__(self):
-        return len(self.valid_idxs)
+        return len(self.records)
 
     def __getitem__(self, i):
-        if self.tar_cache is None:
-            self.tar_cache = TarCache()
-        rec = self.records[self.valid_idxs[i]]
+        if self.tar_reader is None:
+            self.tar_reader = FastTarReader()
+        rec = self.records[i]
         try:
-            img = load_rgb(rec, self.tar_cache)
+            img_np = load_rgb_np(rec, self.tar_reader)
             if random.random() < 0.5:
-                img = img.transpose(Image.FLIP_LEFT_RIGHT)
-            x = self.img_tf(img)
+                img_np = img_np[:, ::-1, :]
+            im_r = cv2.resize(img_np, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
+            x = rgb_uint8_to_tensor(im_r)
         except Exception:
             x = torch.zeros(3, self.img_size, self.img_size)
         alpha = torch.ones((1, self.img_size, self.img_size), dtype=torch.float32)
 
-        long_c = (rec.get("long_caption") or "").strip()
-        short_cs = [c.strip() for c in (rec.get("short_captions") or []) if c and c.strip() and c.strip() in self.short_map]
-        use_long = bool(long_c and long_c in self.long_map) and (not short_cs or random.random() < 0.55)
+        lidx = rec["_lc_idx"]
+        sc_idxs = rec["_sc_idxs"]
+        use_long = (lidx >= 0) and (not sc_idxs or random.random() < 0.55)
         if use_long:
-            txt_4096 = torch.from_numpy(np.array(self.long_feats[self.long_map[long_c]], dtype=np.float32))
+            txt_4096 = torch.from_numpy(np.array(self.long_feats[lidx], dtype=np.float32))
         else:
-            txt_4096 = torch.from_numpy(np.array(self.short_feats[self.short_map[random.choice(short_cs)]], dtype=np.float32))
+            sidx = random.choice(sc_idxs)
+            txt_4096 = torch.from_numpy(np.array(self.short_feats[sidx], dtype=np.float32))
         return x, alpha, txt_4096
 
 
 class RegionTriBranchDataset(Dataset):
     """
-    Produces the three-branch tuple (I, I_cl, M, raw_M, I', M', T_long, T_short, class_id)
+    Produces the three-branch tuple (I, I_cl, M, raw_M, I', M', T_reg, tid_reg, T_short, class_id)
     for unified L_CL + alpha * L_FC + beta * L_LG training.
     """
     def __init__(
@@ -222,17 +259,16 @@ class RegionTriBranchDataset(Dataset):
         long_cap_prefix,
         phrase_prefix: str = "",
         phrase_map_path: str = "",
-        phrase_prob: float = 0.0,
-        blur_prob: float = 0.30,
+        phrase_prob: float = 0.55,
+        blur_prob: float = 0.0,
         crop_scale: float = 1.5,
         img_size: int = 224,
     ):
         self.img_size = img_size
+        self.phrase_prob = float(phrase_prob)
         self.blur_prob = float(blur_prob)
         self.crop_scale = float(crop_scale)
-        _, self.img_tf_np, self.raw_mask_tf, self.mask_tf = build_transforms(img_size)
 
-        raw_records = [json.loads(l) for l in open(manifest_path, encoding="utf-8")]
         catmap_path = f"{short_cat_prefix}.catmap.json"
         if os.path.exists(catmap_path) and os.path.exists(f"{short_cat_prefix}.npy"):
             meta = json.load(open(catmap_path, encoding="utf-8"))
@@ -245,12 +281,11 @@ class RegionTriBranchDataset(Dataset):
             self.short_feats = None
 
         txts = json.load(open(f"{long_cap_prefix}.texts.json", encoding="utf-8"))
-        self.long_map = {t: i for i, t in enumerate(txts)}
+        long_map = {t: i for i, t in enumerate(txts)}
         self.long_feats = np.load(f"{long_cap_prefix}.npy", mmap_mode="r")
 
-        self.phrase_prob = float(phrase_prob)
-        self.lc_to_phrase = {}
-        self.phrase_map = {}
+        phrase_map = {}
+        lc_to_phrase = {}
         self.phrase_feats = None
         if (
             phrase_prefix
@@ -260,75 +295,104 @@ class RegionTriBranchDataset(Dataset):
             and os.path.exists(f"{phrase_prefix}.texts.json")
             and os.path.exists(f"{phrase_prefix}.npy")
         ):
-            self.lc_to_phrase = json.load(open(phrase_map_path, encoding="utf-8"))
+            lc_to_phrase = json.load(open(phrase_map_path, encoding="utf-8"))
             ptxts = json.load(open(f"{phrase_prefix}.texts.json", encoding="utf-8"))
-            self.phrase_map = {t: i for i, t in enumerate(ptxts)}
+            phrase_map = {t: i for i, t in enumerate(ptxts)}
             self.phrase_feats = np.load(f"{phrase_prefix}.npy", mmap_mode="r")
 
         self.records = []
         self.img_keys = []
         self.text_keys = []
-        for r in raw_records:
-            lc = (r.get("long_caption") or "").strip()
-            sl = (r.get("short_label") or "").strip().lower()
-            has_l = bool(lc and lc in self.long_map)
-            has_s = bool(sl and sl in self.cat_to_feat_idxs)
-            if not (has_l or has_s):
-                continue
-            ikey = r.get("image_path") or (r.get("tar_path", "") + "::" + r.get("tar_member", ""))
-            tkey = lc if has_l else ("cat::" + sl)
-            self.records.append(r)
-            self.img_keys.append(ikey)
-            self.text_keys.append(tkey)
-        self.tar_cache = None
+        with open(manifest_path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                lc = (r.get("long_caption") or "").strip()
+                sl = (r.get("short_label") or "").strip().lower()
+                lidx = long_map.get(lc, -1) if lc else -1
+                cid = self.cat_to_id.get(sl, -1) if sl else -1
+                if lidx < 0 and cid < 0:
+                    continue
+                pidx = -1
+                if lidx >= 0 and self.phrase_feats is not None:
+                    ph = lc_to_phrase.get(lc, "")
+                    if ph:
+                        pidx = phrase_map.get(ph, -1)
+                ikey = r.get("image_path") or (r.get("tar_path", "") + "::" + r.get("tar_member", ""))
+                tkey = lc if lidx >= 0 else ("cat::" + sl)
+                compact = {
+                    "image_path": r.get("image_path", ""),
+                    "mask": r["mask"],
+                    "lidx": lidx,
+                    "pidx": pidx,
+                    "cid": cid,
+                    "sl": sl if cid >= 0 else "",
+                }
+                if r.get("tar_path"):
+                    compact["tar_path"] = r["tar_path"]
+                    compact["tar_member"] = r["tar_member"]
+                    if "tar_offset" in r:
+                        compact["tar_offset"] = r["tar_offset"]
+                        compact["tar_size"] = r["tar_size"]
+                self.records.append(compact)
+                self.img_keys.append(ikey)
+                self.text_keys.append(tkey)
+        self.tar_reader = None
         self._img_lru = {}
 
     def __len__(self):
         return len(self.records)
 
     def _get_img_np(self, rec):
-        ikey = rec.get("image_path") or (rec.get("tar_path", "") + "::" + rec.get("tar_member", ""))
+        ikey = rec["image_path"] or (rec.get("tar_path", "") + "::" + rec.get("tar_member", ""))
         cached = self._img_lru.get(ikey)
         if cached is not None:
             return cached
-        if len(self._img_lru) >= 32:
+        if len(self._img_lru) >= 24:
             self._img_lru.clear()
-        img_np = np.array(load_rgb(rec, self.tar_cache))
-        self._img_lru[ikey] = img_np
-        return img_np
+        img_np = load_rgb_np(rec, self.tar_reader)
+        im_r = cv2.resize(img_np, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
+        val = (img_np, im_r)
+        self._img_lru[ikey] = val
+        return val
 
     def __getitem__(self, idx):
-        if self.tar_cache is None:
-            self.tar_cache = TarCache()
+        if self.tar_reader is None:
+            self.tar_reader = FastTarReader()
         rec = self.records[idx]
-        lc = (rec.get("long_caption") or "").strip()
-        sl = (rec.get("short_label") or "").strip().lower()
         try:
-            img_np = self._get_img_np(rec)
-            h, w = img_np.shape[:2]
-            m = decode_mask(rec["mask"], h, w)
-            if m.shape[0] != h or m.shape[1] != w:
-                m = (np.array(Image.fromarray(m * 255).resize((w, h), Image.NEAREST)) > 127).astype(np.uint8)
-            if random.random() < 0.5:
-                img_np = np.ascontiguousarray(img_np[:, ::-1, :])
-                m = np.ascontiguousarray(m[:, ::-1])
+            img_np, im_r = self._get_img_np(rec)
+            ih, iw = img_np.shape[:2]
+            m = decode_mask(rec["mask"], ih, iw)
+            do_flip = random.random() < 0.5
 
-            x_full = self.img_tf_np(img_np)
-            raw_m = self.raw_mask_tf(m * 255)
-            alpha_m = self.mask_tf(m * 255)
+            m_r_u8 = cv2.resize(m * 255, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
+            sc = self.crop_scale if random.random() < 0.80 else random.uniform(1.25, 1.75)
+            pad_v = 255 if random.random() < 0.90 else 120
+            c_img_r, c_m_r_u8 = masked_square_crop_resized(img_np, m, img_size=self.img_size, scale=sc, pad_val=pad_v)
 
+            if do_flip:
+                im_use = np.ascontiguousarray(im_r[:, ::-1, :])
+                m_r_u8 = np.ascontiguousarray(m_r_u8[:, ::-1])
+                c_img_r = np.ascontiguousarray(c_img_r[:, ::-1, :])
+                c_m_r_u8 = np.ascontiguousarray(c_m_r_u8[:, ::-1])
+            else:
+                im_use = im_r
+
+            x_full = rgb_uint8_to_tensor(im_use)
             if self.blur_prob > 0 and random.random() < self.blur_prob:
-                blur_bg = cv2.GaussianBlur(img_np, (51, 51), 0)
-                comp = np.where(m[:, :, None] > 0, img_np, blur_bg)
-                x_cl = self.img_tf_np(comp)
+                blur_bg = cv2.GaussianBlur(im_use, (19, 19), 0)
+                comp = np.where(m_r_u8[:, :, None] > 127, im_use, blur_bg)
+                x_cl = rgb_uint8_to_tensor(comp)
             else:
                 x_cl = x_full
 
-            sc = self.crop_scale if random.random() < 0.80 else random.uniform(1.25, 1.75)
-            pad_v = 255 if random.random() < 0.90 else 120
-            c_img, c_m = masked_square_crop(img_np, m, scale=sc, pad_val=pad_v)
-            x_crop = self.img_tf_np(c_img)
-            alpha_crop = self.mask_tf(c_m * 255)
+            raw_m_f = m_r_u8.astype(np.float32) * (1.0 / 255.0)
+            raw_m = torch.from_numpy(raw_m_f).unsqueeze(0)
+            alpha_m = torch.from_numpy((raw_m_f - 0.5) * (1.0 / 0.26)).unsqueeze(0)
+
+            x_crop = rgb_uint8_to_tensor(c_img_r)
+            c_m_f = c_m_r_u8.astype(np.float32) * (1.0 / 255.0)
+            alpha_crop = torch.from_numpy((c_m_f - 0.5) * (1.0 / 0.26)).unsqueeze(0)
         except Exception:
             x_full = torch.zeros(3, self.img_size, self.img_size)
             x_cl = x_full
@@ -337,45 +401,86 @@ class RegionTriBranchDataset(Dataset):
             alpha_m = torch.full((1, self.img_size, self.img_size), ALPHA_NORM_ONE)
             alpha_crop = alpha_m
 
-        if lc and lc in self.long_map:
-            if (
-                self.phrase_feats is not None
-                and self.phrase_prob > 0
-                and random.random() < self.phrase_prob
-                and lc in self.lc_to_phrase
-                and self.lc_to_phrase[lc] in self.phrase_map
-            ):
-                pidx = self.phrase_map[self.lc_to_phrase[lc]]
-                t_long = torch.from_numpy(np.array(self.phrase_feats[pidx], dtype=np.float32))
+        lidx = rec["lidx"]
+        pidx = rec["pidx"]
+        cid = rec["cid"]
+        if lidx >= 0:
+            if pidx >= 0 and self.phrase_prob > 0 and random.random() < self.phrase_prob:
+                t_reg = torch.from_numpy(np.array(self.phrase_feats[pidx], dtype=np.float32))
+                tid_reg = 500000 + pidx
             else:
-                t_long = torch.from_numpy(np.array(self.long_feats[self.long_map[lc]], dtype=np.float32))
+                t_reg = torch.from_numpy(np.array(self.long_feats[lidx], dtype=np.float32))
+                tid_reg = 5000000 + lidx
         else:
-            fidx = random.choice(self.cat_to_feat_idxs[sl])
-            t_long = torch.from_numpy(np.array(self.short_feats[fidx], dtype=np.float32))
+            fidx = random.choice(self.cat_to_feat_idxs[rec["sl"]])
+            t_reg = torch.from_numpy(np.array(self.short_feats[fidx], dtype=np.float32))
+            tid_reg = cid
 
-        if sl and sl in self.cat_to_feat_idxs and self.short_feats is not None:
-            fidx = random.choice(self.cat_to_feat_idxs[sl])
-            t_short = torch.from_numpy(np.array(self.short_feats[fidx], dtype=np.float32))
-            cid = self.cat_to_id[sl]
+        if cid >= 0 and self.short_feats is not None:
+            sfidx = random.choice(self.cat_to_feat_idxs[rec["sl"]])
+            t_short = torch.from_numpy(np.array(self.short_feats[sfidx], dtype=np.float32))
         else:
-            t_short = t_long
-            cid = -1
+            t_short = t_reg
 
-        return x_full, x_cl, alpha_m, raw_m, x_crop, alpha_crop, t_long, t_short, cid
+        return x_full, x_cl, alpha_m, raw_m, x_crop, alpha_crop, t_reg, tid_reg, t_short, cid
+
+
+class SameImageChunkedBatchSampler(Sampler):
+    """Visits 100% of regions every epoch while grouping up to K same-image regions per batch."""
+    def __init__(self, dataset: RegionTriBranchDataset, batch_size: int, k_per_img: int = 8,
+                 num_replicas: int = 1, rank: int = 0, seed: int = 42):
+        self.batch_size = batch_size
+        self.k_per_img = k_per_img
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.seed = seed
+        self.epoch = 0
+
+        by_img = defaultdict(list)
+        for idx, ik in enumerate(dataset.img_keys):
+            by_img[ik].append(idx)
+        self.img_lists = list(by_img.values())
+        self.total_items = len(dataset)
+
+    def set_epoch(self, epoch: int):
+        self.epoch = epoch
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        chunks = []
+        for grp in self.img_lists:
+            g = list(grp)
+            rng.shuffle(g)
+            for i in range(0, len(g), self.k_per_img):
+                chunks.append(g[i : i + self.k_per_img])
+        rng.shuffle(chunks)
+
+        all_batches = []
+        cur = []
+        for ch in chunks:
+            if len(cur) + len(ch) > self.batch_size:
+                need = self.batch_size - len(cur)
+                cur.extend(ch[:need])
+                all_batches.append(cur)
+                cur = list(ch[need:])
+            else:
+                cur.extend(ch)
+                if len(cur) == self.batch_size:
+                    all_batches.append(cur)
+                    cur = []
+
+        n_total = (len(all_batches) // self.num_replicas) * self.num_replicas
+        for bi in range(self.rank, n_total, self.num_replicas):
+            yield all_batches[bi]
+
+    def __len__(self):
+        return max(1, (self.total_items // self.batch_size) // self.num_replicas)
 
 
 class SameImageGroupedBatchSampler(Sampler):
-    """Packs up to K distinct-description regions from the same image into each mini-batch."""
-    def __init__(
-        self,
-        dataset: RegionTriBranchDataset,
-        batch_size: int,
-        k_per_img: int = 6,
-        include_single: bool = True,
-        num_replicas: int = 1,
-        rank: int = 0,
-        seed: int = 42,
-    ):
+    """Packs up to K distinct-description regions per image into each mini-batch (used in fast mode)."""
+    def __init__(self, dataset: RegionTriBranchDataset, batch_size: int, k_per_img: int = 6,
+                 num_replicas: int = 1, rank: int = 0, seed: int = 42):
         self.batch_size = batch_size
         self.k_per_img = k_per_img
         self.num_replicas = num_replicas
@@ -387,8 +492,7 @@ class SameImageGroupedBatchSampler(Sampler):
         for idx, (ik, tk) in enumerate(zip(dataset.img_keys, dataset.text_keys)):
             if tk not in by_img[ik]:
                 by_img[ik][tk] = idx
-        min_len = 1 if include_single else 2
-        self.groups = [list(d.values()) for d in by_img.values() if len(d) >= min_len]
+        self.groups = [list(d.values()) for d in by_img.values() if d]
 
     def set_epoch(self, epoch: int):
         self.epoch = epoch
@@ -401,11 +505,8 @@ class SameImageGroupedBatchSampler(Sampler):
         all_batches = []
         cur = []
         for grp in groups:
-            if len(grp) > self.k_per_img:
-                picks = rng.sample(grp, self.k_per_img)
-            else:
-                picks = list(grp)
-                rng.shuffle(picks)
+            picks = rng.sample(grp, self.k_per_img) if len(grp) > self.k_per_img else list(grp)
+            rng.shuffle(picks)
             if len(cur) + len(picks) > self.batch_size:
                 if len(cur) < self.batch_size:
                     cur.extend(picks[: self.batch_size - len(cur)])
@@ -491,6 +592,16 @@ def extract_roi_pooled_features(visual, patch_map: torch.Tensor, raw_mask: torch
     return F.normalize(proj_feat.float(), dim=-1)
 
 
+def coalesced_all_reduce_grads(model):
+    grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
+    if not grads:
+        return
+    flat = _flatten_dense_tensors(grads)
+    dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+    for g, synced in zip(grads, _unflatten_dense_tensors(flat, grads)):
+        g.copy_(synced)
+
+
 @torch.no_grad()
 def enforce_exact_zero_dc(model):
     proj = model.visual.alpha_patch_embed.proj
@@ -524,6 +635,7 @@ def export_clean_state_dict(state_dict: dict, out_path: Path, zero_dc: bool = Tr
 
 def main():
     ap = argparse.ArgumentParser(description="PixCLIP Three-Branch Trainer (L_CL + alpha * L_FC + beta * L_LG)")
+    ap.add_argument("--fast-mode", action="store_true", help="Enable optional fast 1-epoch training mode")
     ap.add_argument("--model-name", default="EVA02-CLIP-B-16")
     ap.add_argument("--img-size", type=int, default=224)
     ap.add_argument("--init-ckpt", required=True, help="Pretrained LLM2CLIP-EVA02 checkpoint path")
@@ -532,30 +644,33 @@ def main():
     ap.add_argument("--text-cache-dir", required=True, help="Directory with pre-encoded 4096-d text features")
     ap.add_argument("--output-dir", required=True, help="Checkpoint output directory")
     ap.add_argument("--save-name", default="PixCLIP_B16.pth", help="Output checkpoint filename")
-    ap.add_argument("--alpha", type=float, default=0.40, help="Weight of Fine-Grained Cropping Alignment L_FC")
+    ap.add_argument("--alpha", type=float, default=0.25, help="Weight of Fine-Grained Cropping Alignment L_FC")
     ap.add_argument("--beta", type=float, default=0.25, help="Weight of Local-Global RoI Enhancement L_LG")
     ap.add_argument("--rho", type=float, default=0.25, help="Patch overlap threshold rho for mask-guided AvgPool")
-    ap.add_argument("--w-global", type=float, default=1.8, help="Weight of global all-1 mask alignment inside L_CL")
-    ap.add_argument("--w-short", type=float, default=1.1, help="Weight of short-text alignment inside L_CL")
-    ap.add_argument("--w-short-fc", type=float, default=1.4, help="Weight of short-text alignment inside L_FC")
-    ap.add_argument("--epochs", type=int, default=1, help="Number of full training epochs")
-    ap.add_argument("--warmup-ratio", type=float, default=0.15, help="Linear warmup fraction of total updates")
-    ap.add_argument("--lr", type=float, default=3.2e-6)
-    ap.add_argument("--head-lr-mult", type=float, default=4.0)
-    ap.add_argument("--alpha-lr", type=float, default=1.3e-3)
+    ap.add_argument("--w-global", type=float, default=5.0, help="Weight of global all-1 mask alignment inside L_CL")
+    ap.add_argument("--w-short", type=float, default=0.65, help="Weight of short-text alignment inside L_CL")
+    ap.add_argument("--w-short-fc", type=float, default=0.85, help="Weight of short-text alignment inside L_FC")
+    ap.add_argument("--epochs", type=int, default=8, help="Number of full training epochs")
+    ap.add_argument("--warmup-steps", type=int, default=800, help="Linear warmup updates (<=0 uses warmup-ratio)")
+    ap.add_argument("--warmup-ratio", type=float, default=0.15, help="Warmup fraction when warmup-steps <= 0")
+    ap.add_argument("--lr", type=float, default=5e-8)
+    ap.add_argument("--head-lr-mult", type=float, default=8.0)
+    ap.add_argument("--alpha-lr", type=float, default=1.5e-5)
+    ap.add_argument("--alpha-bias-mult", type=float, default=256.0)
     ap.add_argument("--adaptor-lr", type=float, default=0.0)
-    ap.add_argument("--wd", type=float, default=0.02)
-    ap.add_argument("--sp-decay", type=float, default=0.016)
-    ap.add_argument("--sp-decay-head", type=float, default=0.003)
-    ap.add_argument("--sp-decay-txt", type=float, default=0.02)
-    ap.add_argument("--ema-decay", type=float, default=0.986)
-    ap.add_argument("--bs-global", type=int, default=128)
+    ap.add_argument("--wd", type=float, default=0.01)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.01)
+    ap.add_argument("--sp-decay", type=float, default=0.0)
+    ap.add_argument("--sp-decay-head", type=float, default=0.0)
+    ap.add_argument("--sp-decay-txt", type=float, default=0.0)
+    ap.add_argument("--ema-decay", type=float, default=0.0)
+    ap.add_argument("--bs-global", type=int, default=96)
     ap.add_argument("--bs-region", type=int, default=128)
-    ap.add_argument("--k-per-img", type=int, default=6)
+    ap.add_argument("--k-per-img", type=int, default=8)
     ap.add_argument("--phrase-prob", type=float, default=0.55)
-    ap.add_argument("--blur-prob", type=float, default=0.30)
+    ap.add_argument("--blur-prob", type=float, default=0.0)
     ap.add_argument("--crop-scale", type=float, default=1.5)
-    ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--grad-checkpointing", action="store_true")
     args = ap.parse_args()
@@ -567,7 +682,7 @@ def main():
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
 
-    seed = 500 + rank
+    seed = (500 if args.fast_mode else 42) + rank
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -578,7 +693,7 @@ def main():
         args.model_name, force_custom_clip=True, pretrained=None,
         use_alpha_channel=True, pre_extract_feature=True,
     )
-    init_sd = torch.load(args.init_ckpt, map_location="cpu")
+    init_sd = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
     if isinstance(init_sd, dict) and "state_dict" in init_sd:
         init_sd = init_sd["state_dict"]
     res = model.load_state_dict(init_sd, strict=False)
@@ -595,55 +710,65 @@ def main():
     model = model.to(device)
     for p in model.parameters():
         dist.broadcast(p.data, src=0)
-    if rank == 0:
-        print(
-            f"[INIT] model={args.model_name} img={args.img_size} alpha={args.alpha} beta={args.beta} "
-            f"rho={args.rho} epochs={args.epochs} missing={res.missing_keys}",
-            flush=True,
-        )
 
+    use_sp = (args.sp_decay > 0 or args.sp_decay_head > 0 or args.sp_decay_txt > 0)
     init_params = {}
-    alpha_params, head_params, vis_decay, vis_nodecay, adaptor_params = [], [], [], [], []
+    alpha_decay, alpha_nodecay = [], []
+    head_decay, head_nodecay = [], []
+    vis_decay, vis_nodecay = [], []
+    adaptor_decay, adaptor_nodecay = [], []
+
     for name, p in model.named_parameters():
+        is_nodecay = p.ndim < 2 or any(k in name for k in ("bias", "norm", "pos_embed", "cls_token", "gamma"))
         if name == "logit_scale":
             p.requires_grad_(False)
         elif name.startswith("text."):
             if args.adaptor_lr > 0:
                 p.requires_grad_(True)
-                adaptor_params.append(p)
-                init_params[name] = p.detach().clone()
+                (adaptor_nodecay if is_nodecay else adaptor_decay).append(p)
+                if use_sp:
+                    init_params[name] = p.detach().clone()
             else:
                 p.requires_grad_(False)
         elif "alpha_patch_embed" in name:
             p.requires_grad_(True)
-            alpha_params.append(p)
+            (alpha_nodecay if is_nodecay else alpha_decay).append(p)
         elif name.startswith("visual.head") or name.startswith("visual.fc_norm"):
             p.requires_grad_(True)
-            head_params.append(p)
-            init_params[name] = p.detach().clone()
+            (head_nodecay if is_nodecay else head_decay).append(p)
+            if use_sp:
+                init_params[name] = p.detach().clone()
         else:
             p.requires_grad_(True)
-            init_params[name] = p.detach().clone()
-            if p.ndim < 2 or any(k in name for k in ("bias", "norm", "pos_embed", "cls_token", "gamma")):
-                vis_nodecay.append(p)
-            else:
-                vis_decay.append(p)
+            (vis_nodecay if is_nodecay else vis_decay).append(p)
+            if use_sp:
+                init_params[name] = p.detach().clone()
 
     param_groups = []
+    if alpha_decay:
+        awd = 0.0 if args.fast_mode else args.wd
+        param_groups.append({"params": alpha_decay, "lr": args.alpha_lr, "weight_decay": awd, "base_lr": args.alpha_lr})
+    if alpha_nodecay:
+        b_lr = args.alpha_lr * args.alpha_bias_mult
+        param_groups.append({"params": alpha_nodecay, "lr": b_lr, "weight_decay": 0.0, "base_lr": b_lr})
+    if head_decay:
+        hlr = args.lr * args.head_lr_mult
+        param_groups.append({"params": head_decay, "lr": hlr, "weight_decay": args.wd, "base_lr": hlr})
+    if head_nodecay:
+        hlr = args.lr * args.head_lr_mult
+        param_groups.append({"params": head_nodecay, "lr": hlr, "weight_decay": 0.0, "base_lr": hlr})
     if vis_decay:
         param_groups.append({"params": vis_decay, "lr": args.lr, "weight_decay": args.wd, "base_lr": args.lr})
     if vis_nodecay:
         param_groups.append({"params": vis_nodecay, "lr": args.lr, "weight_decay": 0.0, "base_lr": args.lr})
-    if head_params:
-        hlr = args.lr * args.head_lr_mult
-        param_groups.append({"params": head_params, "lr": hlr, "weight_decay": args.wd, "base_lr": hlr})
-    if alpha_params:
-        param_groups.append({"params": alpha_params, "lr": args.alpha_lr, "weight_decay": 0.0, "base_lr": args.alpha_lr})
-    if adaptor_params:
-        param_groups.append({"params": adaptor_params, "lr": args.adaptor_lr, "weight_decay": 0.0, "base_lr": args.adaptor_lr})
+    if adaptor_decay:
+        param_groups.append({"params": adaptor_decay, "lr": args.adaptor_lr, "weight_decay": args.wd, "base_lr": args.adaptor_lr})
+    if adaptor_nodecay:
+        param_groups.append({"params": adaptor_nodecay, "lr": args.adaptor_lr, "weight_decay": 0.0, "base_lr": args.adaptor_lr})
 
     opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-6)
-    ema_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()} if rank == 0 else None
+    use_ema = args.ema_decay > 0
+    ema_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()} if (rank == 0 and use_ema) else None
 
     tc = Path(args.text_cache_dir)
     ds_g = GlobalImageDataset(args.global_manifest, tc / "txt_global_long", tc / "txt_global_short", img_size=args.img_size)
@@ -660,25 +785,26 @@ def main():
     )
 
     sp_g = DistributedSampler(ds_g, num_replicas=world, rank=rank, shuffle=True, drop_last=True)
-    sp_r = SameImageGroupedBatchSampler(
-        ds_r,
-        batch_size=args.bs_region,
-        k_per_img=args.k_per_img,
-        include_single=True,
-        num_replicas=world,
-        rank=rank,
-    )
+    if args.fast_mode:
+        sp_r = SameImageGroupedBatchSampler(ds_r, batch_size=args.bs_region, k_per_img=args.k_per_img, num_replicas=world, rank=rank)
+    else:
+        sp_r = SameImageChunkedBatchSampler(ds_r, batch_size=args.bs_region, k_per_img=args.k_per_img, num_replicas=world, rank=rank)
+
     steps_per_epoch = len(sp_r)
     total_steps = max(1, args.epochs * steps_per_epoch)
-    warmup_steps = max(1, int(round(total_steps * args.warmup_ratio)))
+    warmup_steps = args.warmup_steps if args.warmup_steps > 0 else max(1, int(round(total_steps * args.warmup_ratio)))
+
     if rank == 0:
+        mode_tag = "fast" if args.fast_mode else "default"
         print(
-            f"[DATA] global={len(ds_g)} regions={len(ds_r)} "
-            f"(batches/epoch={steps_per_epoch}, epochs={args.epochs}, global_bs={args.bs_global * world})",
+            f"[INIT] mode={mode_tag} model={args.model_name} img={args.img_size} "
+            f"global={len(ds_g)} regions={len(ds_r)} epochs={args.epochs} "
+            f"steps/ep={steps_per_epoch} total_steps={total_steps} warmup={warmup_steps} "
+            f"alpha={args.alpha} beta={args.beta} rho={args.rho} bs={args.bs_region}x{world}",
             flush=True,
         )
 
-    dl_g = DataLoader(ds_g, batch_size=args.bs_global, sampler=sp_g, num_workers=args.num_workers, pin_memory=True, drop_last=True, persistent_workers=(args.num_workers > 0), worker_init_fn=_worker_init)
+    dl_g = DataLoader(ds_g, batch_size=args.bs_global, sampler=sp_g, num_workers=min(2, args.num_workers), pin_memory=True, drop_last=True, persistent_workers=(args.num_workers > 0), worker_init_fn=_worker_init)
     dl_r = DataLoader(ds_r, batch_sampler=sp_r, num_workers=args.num_workers, pin_memory=True, persistent_workers=(args.num_workers > 0), worker_init_fn=_worker_init)
     it_g = infinite_loader(dl_g, sp_g)
 
@@ -691,94 +817,92 @@ def main():
         for batch_r in dl_r:
             global_step += 1
             if global_step <= warmup_steps:
-                mult = global_step / warmup_steps
+                mult = global_step / max(1, warmup_steps)
             else:
                 prog = min(1.0, (global_step - warmup_steps) / max(1, total_steps - warmup_steps))
-                mult = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                mult = args.min_lr_ratio + (1.0 - args.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in opt.param_groups:
                 pg["lr"] = pg["base_lr"] * mult
 
             opt.zero_grad(set_to_none=True)
 
-            # Branch 1a: Global all-1 mask alignment inside L_CL (all-gathered)
             gx, ga, gtxt = next(it_g)
+            x_full, x_cl, alpha_m, raw_m, x_crop, alpha_crop, t_reg, tid_reg, t_short, cid = batch_r
+
             gx = gx.to(device, non_blocking=True)
             ga = ga.to(device, non_blocking=True)
             gtxt = gtxt.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                gv = model.encode_image(gx, alpha=ga, normalize=True)
-                if args.adaptor_lr > 0:
-                    gt = model.encode_text(gtxt, normalize=True)
-                else:
-                    with torch.no_grad():
-                        gt = model.encode_text(gtxt, normalize=True)
-                l_cl_global = symmetric_infonce(gv.float(), gt.float(), model.logit_scale, gather=True)
-            if args.w_global > 0:
-                (args.w_global * l_cl_global).backward()
 
-            # Unified region tuple (I, I_cl, M, raw_M, I', M', T_long, T_short, class_id)
-            x_full, x_cl, alpha_m, raw_m, x_crop, alpha_crop, t_long, t_short, cid = batch_r
             x_full = x_full.to(device, non_blocking=True)
             x_cl = x_cl.to(device, non_blocking=True)
             alpha_m = alpha_m.to(device, non_blocking=True)
             raw_m = raw_m.to(device, non_blocking=True)
             x_crop = x_crop.to(device, non_blocking=True)
             alpha_crop = alpha_crop.to(device, non_blocking=True)
-            t_long = t_long.to(device, non_blocking=True)
+            t_reg = t_reg.to(device, non_blocking=True)
+            tid_reg = tid_reg.to(device, non_blocking=True)
             t_short = t_short.to(device, non_blocking=True)
             cid = cid.to(device, non_blocking=True)
             valid_short = cid >= 0
 
+            # Branch 1a: Global all-1 mask alignment inside L_CL (all-gathered)
+            if args.w_global > 0:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gv = model.encode_image(gx, alpha=ga, normalize=True)
+                    if args.adaptor_lr > 0:
+                        gt = model.encode_text(gtxt, normalize=True)
+                    else:
+                        with torch.no_grad():
+                            gt = model.encode_text(gtxt, normalize=True)
+                    l_cl_global = symmetric_infonce(gv.float(), gt.float(), model.logit_scale, gather=True)
+                (args.w_global * l_cl_global).backward()
+            else:
+                l_cl_global = x_full.new_zeros((), dtype=torch.float32)
+
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 if args.adaptor_lr > 0:
-                    et_long_det = model.encode_text(t_long, normalize=True).detach()
+                    et_reg_det = model.encode_text(t_reg, normalize=True).detach()
                     et_short_det = model.encode_text(t_short, normalize=True).detach()
                 else:
                     with torch.no_grad():
-                        et_long_det = model.encode_text(t_long, normalize=True)
+                        et_reg_det = model.encode_text(t_reg, normalize=True)
                         et_short_det = model.encode_text(t_short, normalize=True)
 
-            # Branch 2: Fine-Grained Cropping Alignment L_FC = L_CL(v_c, t_c)
+            # Branch 2: Fine-Grained Cropping Alignment (L_FC)
             if args.alpha > 0:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     vc = model.encode_image(x_crop, alpha=alpha_crop, normalize=True)
-                    l_fc_long = symmetric_infonce(vc.float(), et_long_det.float(), model.logit_scale, gather=False)
+                    l_fc = symmetric_infonce(vc.float(), et_reg_det.float(), model.logit_scale, class_ids=tid_reg, gather=False)
                     if args.w_short_fc > 0 and valid_short.any():
-                        l_fc_short = symmetric_infonce(
+                        l_fc = l_fc + args.w_short_fc * symmetric_infonce(
                             vc[valid_short].float(),
                             et_short_det[valid_short].float(),
                             model.logit_scale,
                             class_ids=cid[valid_short],
                             gather=False,
                         )
-                    else:
-                        l_fc_short = vc.new_zeros((), dtype=torch.float32)
-                    l_fc = l_fc_long + args.w_short_fc * l_fc_short
                 (args.alpha * l_fc).backward()
             else:
-                l_fc = l_cl_global.new_zeros(())
+                l_fc = x_full.new_zeros((), dtype=torch.float32)
 
-            # Branch 1b (Mask-Text L_CL) + Branch 3 (Local-Global RoI L_LG)
+            # Branch 1b (Region L_CL) + Branch 3 (Local-Global RoI L_LG)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 ev = model.encode_image(x_cl, alpha=alpha_m, normalize=True)
                 if args.adaptor_lr > 0:
-                    et_long = model.encode_text(t_long, normalize=True)
+                    et_reg = model.encode_text(t_reg, normalize=True)
                     et_short = model.encode_text(t_short, normalize=True)
                 else:
-                    et_long = et_long_det
+                    et_reg = et_reg_det
                     et_short = et_short_det
-                l_cl_long = symmetric_infonce(ev.float(), et_long.float(), model.logit_scale, gather=False)
+                l_cl_reg = symmetric_infonce(ev.float(), et_reg.float(), model.logit_scale, class_ids=tid_reg, gather=False)
                 if args.w_short > 0 and valid_short.any():
-                    l_cl_short = symmetric_infonce(
+                    l_cl_reg = l_cl_reg + args.w_short * symmetric_infonce(
                         ev[valid_short].float(),
                         et_short[valid_short].float(),
                         model.logit_scale,
                         class_ids=cid[valid_short],
                         gather=False,
                     )
-                else:
-                    l_cl_short = ev.new_zeros((), dtype=torch.float32)
-                l_cl_reg = l_cl_long + args.w_short * l_cl_short
 
                 if args.beta > 0:
                     ones_m = torch.ones((x_full.size(0), 1, args.img_size, args.img_size), device=device, dtype=x_full.dtype)
@@ -790,55 +914,53 @@ def main():
 
             (l_cl_reg + args.beta * l_lg).backward()
 
-            l_cl_tot = l_cl_reg.detach() + args.w_global * l_cl_global.detach()
-            loss_tot = l_cl_tot + args.alpha * l_fc.detach() + args.beta * l_lg.detach()
-
-            for p in model.parameters():
-                if p.requires_grad and p.grad is not None:
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
-
+            coalesced_all_reduce_grads(model)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
 
-            with torch.no_grad():
-                for name, p in model.named_parameters():
-                    if not p.requires_grad or name not in init_params:
-                        continue
-                    if name.startswith("text."):
-                        coeff = args.sp_decay_txt * mult
-                    elif name.startswith("visual.head") or name.startswith("visual.fc_norm"):
-                        coeff = args.sp_decay_head * mult
-                    else:
-                        coeff = args.sp_decay * mult
-                    if coeff > 0:
-                        p.data.add_(init_params[name] - p.data, alpha=coeff)
+            if use_sp:
+                with torch.no_grad():
+                    for name, p in model.named_parameters():
+                        if not p.requires_grad or name not in init_params:
+                            continue
+                        if name.startswith("text."):
+                            coeff = args.sp_decay_txt * mult
+                        elif name.startswith("visual.head") or name.startswith("visual.fc_norm"):
+                            coeff = args.sp_decay_head * mult
+                        else:
+                            coeff = args.sp_decay * mult
+                        if coeff > 0:
+                            p.data.add_(init_params[name] - p.data, alpha=coeff)
 
             enforce_exact_zero_dc(model)
 
             if rank == 0:
-                with torch.no_grad():
-                    d = args.ema_decay
-                    for k, v in model.state_dict().items():
-                        if v.dtype.is_floating_point:
-                            ema_state[k].mul_(d).add_(v.detach().cpu(), alpha=1.0 - d)
-                        else:
-                            ema_state[k].copy_(v.detach().cpu())
+                if use_ema:
+                    with torch.no_grad():
+                        d = args.ema_decay
+                        for k, v in model.state_dict().items():
+                            if v.dtype.is_floating_point:
+                                ema_state[k].mul_(d).add_(v.detach().cpu(), alpha=1.0 - d)
+                            else:
+                                ema_state[k].copy_(v.detach().cpu())
 
                 if global_step % args.log_every == 0 or global_step == 1:
                     dt = time.time() - t0
+                    l_tot = l_cl_reg.item() + args.w_global * l_cl_global.item() + args.alpha * l_fc.item() + args.beta * l_lg.item()
                     print(
                         f"[epoch {epoch}/{args.epochs} | iter {global_step:4d}/{total_steps}] lr={opt.param_groups[0]['lr']:.2e} "
-                        f"L_CL={l_cl_tot.item():.3f} (glob={l_cl_global.item():.3f}, long={l_cl_long.item():.3f}, short={l_cl_short.item():.3f}) "
-                        f"L_FC={l_fc.item():.3f} L_LG={l_lg.item():.3f} tot={loss_tot.item():.3f} "
-                        f"({global_step/dt:.2f} it/s, {dt:.0f}s)",
+                        f"L_CL={l_cl_reg.item():.3f} L_G={l_cl_global.item():.3f} L_FC={l_fc.item():.3f} "
+                        f"L_LG={l_lg.item():.3f} tot={l_tot:.3f} ({global_step/dt:.2f} it/s, {dt:.0f}s)",
                         flush=True,
                     )
 
-        if rank == 0 and args.epochs > 1:
-            export_clean_state_dict(ema_state, out_dir / f"epoch_{epoch:02d}.pth", zero_dc=True)
+        if rank == 0 and args.epochs > 1 and epoch in (2, 4, 6, args.epochs):
+            src_sd = ema_state if use_ema else model.state_dict()
+            export_clean_state_dict(src_sd, out_dir / f"epoch_{epoch:02d}.pth", zero_dc=True)
 
     if rank == 0:
-        export_clean_state_dict(ema_state, out_dir / args.save_name, zero_dc=True)
+        src_sd = ema_state if use_ema else model.state_dict()
+        export_clean_state_dict(src_sd, out_dir / args.save_name, zero_dc=True)
 
     dist.barrier()
     dist.destroy_process_group()

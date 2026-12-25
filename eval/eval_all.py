@@ -238,6 +238,10 @@ def eval_instance_coco(model, data_root: Path, cache_dir: Path, img_size: int, d
     anns = coco.loadAnns(ann_ids)
     img_lru = {}
     top1, top5, total = 0, 0, 0
+    num_cats = len(cats)
+    cat_top1 = np.zeros(num_cats, dtype=np.int64)
+    cat_top5 = np.zeros(num_cats, dtype=np.int64)
+    cat_tot = np.zeros(num_cats, dtype=np.int64)
     xs_buf, as_buf, ys_buf = [], [], []
 
     def flush():
@@ -250,9 +254,15 @@ def eval_instance_coco(model, data_root: Path, cache_dir: Path, img_size: int, d
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             vf = model.encode_image(x, alpha=a, normalize=True).float() if use_alpha else model.encode_image(x, normalize=True).float()
         logits = vf @ tf.T
-        top1 += (logits.argmax(dim=1) == y).sum().item()
-        top5 += (logits.topk(5, dim=1).indices == y.unsqueeze(1)).any(dim=1).sum().item()
+        hit1 = (logits.argmax(dim=1) == y).cpu().numpy()
+        hit5 = (logits.topk(5, dim=1).indices == y.unsqueeze(1)).any(dim=1).cpu().numpy()
+        y_np = np.asarray(ys_buf, dtype=np.int64)
+        top1 += int(hit1.sum())
+        top5 += int(hit5.sum())
         total += len(ys_buf)
+        np.add.at(cat_tot, y_np, 1)
+        np.add.at(cat_top1, y_np, hit1.astype(np.int64))
+        np.add.at(cat_top5, y_np, hit5.astype(np.int64))
         xs_buf.clear(); as_buf.clear(); ys_buf.clear()
 
     for ann in anns:
@@ -275,7 +285,12 @@ def eval_instance_coco(model, data_root: Path, cache_dir: Path, img_size: int, d
         if len(xs_buf) >= 128:
             flush()
     flush()
+    valid = cat_tot > 0
+    macro_top1 = 100.0 * float((cat_top1[valid] / cat_tot[valid]).mean()) if valid.any() else 0.0
+    macro_top5 = 100.0 * float((cat_top5[valid] / cat_tot[valid]).mean()) if valid.any() else 0.0
     return {
+        "instance_coco_macro_top1": macro_top1,
+        "instance_coco_macro_top5": macro_top5,
         "instance_coco_top1": 100.0 * top1 / max(1, total),
         "instance_coco_top5": 100.0 * top5 / max(1, total),
     }

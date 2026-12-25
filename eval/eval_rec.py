@@ -160,12 +160,15 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--model-name", default="EVA02-CLIP-B-16")
     ap.add_argument("--img-size", type=int, default=224)
-    ap.add_argument("--data-dir", required=True, help="Directory with refcoco*_val/testa.jsonl and *_dets_dict.json")
+    ap.add_argument("--data-dir", required=True, help="Directory with refcoco*_val/testa/testb.jsonl, refcocog_val/test.jsonl and *_dets_dict.json")
     ap.add_argument("--coco-dirs", nargs="+", required=True, help="COCO image directories (train2014 / train2017 / val2017)")
     ap.add_argument("--parser-dir", default="eval/parser", help="Directory containing interpreter.py and methods/parse.py")
     ap.add_argument("--sam-masks-json", default="", help="Optional cached SAM mask RLE JSON")
     ap.add_argument("--cache-dir", default="eval_cache")
-    ap.add_argument("--splits", default="refcoco_val,refcoco_testa,refcoco+_val,refcoco+_testa,refcocog_val")
+    ap.add_argument(
+        "--splits",
+        default="refcoco_val,refcoco_testa,refcoco_testb,refcoco+_val,refcoco+_testa,refcoco+_testb,refcocog_val,refcocog_test",
+    )
     ap.add_argument("--out-json", default="")
     ap.add_argument("--no-alpha", action="store_true")
     args = ap.parse_args()
