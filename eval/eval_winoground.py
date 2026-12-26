@@ -6,6 +6,7 @@ Computes exact Text, Image, and Group scores across all 400 image-caption pairs
 with explicit L2 normalization (`normalize=True`).
 """
 import argparse
+import sys
 import glob
 import io
 import json
@@ -16,6 +17,10 @@ import pyarrow.parquet as pq
 import torch
 from PIL import Image
 from torchvision import transforms
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder

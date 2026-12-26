@@ -20,6 +20,10 @@ from PIL import Image
 from pycocotools import mask as mask_util
 from torchvision import transforms
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder
 

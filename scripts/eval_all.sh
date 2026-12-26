@@ -4,6 +4,8 @@ set -euo pipefail
 CKPT=${CKPT:-"checkpoints/PixCLIP_B16.pth"}
 DATA_ROOT=${DATA_ROOT:-"data"}
 CACHE_DIR=${CACHE_DIR:-"eval_cache"}
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
 
 python eval/eval_all.py \
     --ckpt "${CKPT}" \

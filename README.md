@@ -23,6 +23,8 @@ huggingface-cli download HudeKing/PixCLIP PixCLIP_L14.pth --local-dir checkpoint
 > The data loader uses a generic JSONL manifest schema (`image_path`, `mask`, `short_label`, `long_caption`) and directly supports **any** open-world region mask-caption dataset in the same format (including Long-GRIT or custom datasets). All training and evaluation scripts are self-contained and end-to-end reproducible.
 >
 > We welcome the community to reproduce training and run evaluation with this codebase at any time; the checkpoint reproduced strictly on public datasets achieves overall slightly higher performance than reported in the paper, demonstrating the reliability of our method. Our released checkpoint consistently outperforms the baseline and competing methods in this field, and everything is fully evaluable and reproducible—please feel free to open an issue if you have any questions.
+>
+> For detailed training hyperparameter alignment, unified fair benchmark results, and manuscript errata, please see [REPRODUCIBILITY_AND_ERRATA.md](REPRODUCIBILITY_AND_ERRATA.md).
 
 ## Installation
 

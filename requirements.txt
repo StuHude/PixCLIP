@@ -16,3 +16,4 @@ tqdm
 spacy
 nltk
 overrides
+open_clip_torch

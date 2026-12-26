@@ -8,6 +8,7 @@ recognition (Instance-COCO, ImageNet-S). All image and text embeddings are
 explicitly L2-normalized (`normalize=True`) for exact cosine similarity.
 """
 import argparse
+import sys
 import csv
 import glob
 import io
@@ -23,6 +24,10 @@ from PIL import Image, ImageFile
 from pycocotools import mask as mask_util
 from pycocotools.coco import COCO
 from torchvision import transforms
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder
@@ -146,8 +151,11 @@ def masked_square_crop(image_np: np.ndarray, bi_mask: np.ndarray, scale: float =
 
 
 def eval_urban1k(model, data_root: Path, cache_dir: Path, img_tf, img_size: int, device, use_alpha: bool, llm_holder: dict):
-    cap_dir = data_root / "Urban1k" / "caption"
-    img_dir = data_root / "Urban1k" / "image"
+    urban_root = data_root / "Urban1k"
+    if not (urban_root / "caption").exists() and (urban_root / "Urban1k" / "caption").exists():
+        urban_root = urban_root / "Urban1k"
+    cap_dir = urban_root / "caption"
+    img_dir = urban_root / "image"
     cap_files = sorted(cap_dir.glob("*.txt"))
     imgs, caps = [], []
     for cf in cap_files:
@@ -167,6 +175,9 @@ def eval_sharegpt4v(model, data_root: Path, cache_dir: Path, img_tf, img_size: i
     imgs, caps = [], []
     for item in ann:
         ip = img_root / Path(item["image"]).name
+        if not ip.exists():
+            alt = data_root / item["image"]
+            ip = alt if alt.exists() else (data_root / "coco" / "train2017" / Path(item["image"]).name)
         if ip.exists():
             imgs.append(ip)
             caps.append(item["conversations"][1]["value"].strip())
@@ -210,11 +221,12 @@ def eval_docci(model, data_root: Path, cache_dir: Path, img_tf, img_size: int, d
                 if p.exists():
                     imgs.append(p)
                     caps.append(obj["description"].strip())
-    imgs_1k, caps_1k = imgs[:1000], caps[:1000]
-    tf = project_text(model, get_text_4096(cache_dir, f"docci_{len(imgs_1k)}", caps_1k, llm_holder, device), device)
-    vf = encode_whole_images(model, imgs_1k, img_tf, img_size, device, use_alpha)
-    i2t, t2i = compute_retrieval_r1(vf, tf, 1)
-    return {"docci_i2t": i2t, "docci_t2i": t2i}
+    tf = project_text(model, get_text_4096(cache_dir, f"docci_{len(imgs)}", caps, llm_holder, device), device)
+    vf = encode_whole_images(model, imgs, img_tf, img_size, device, use_alpha)
+    i2t_5k, t2i_5k = compute_retrieval_r1(vf, tf, 1)
+    n1k = min(1000, len(imgs))
+    i2t_1k, t2i_1k = compute_retrieval_r1(vf[:n1k], tf[:n1k], 1)
+    return {"docci_5k_i2t": i2t_5k, "docci_5k_t2i": t2i_5k, "docci_1k_i2t": i2t_1k, "docci_1k_t2i": t2i_1k}
 
 
 @torch.no_grad()

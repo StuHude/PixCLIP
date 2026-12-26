@@ -6,6 +6,7 @@ Uses the official DOCCI `split == "test"` entries paired with their
 corresponding `images/test_*.jpg` images (supporting both 1K and full 5K test splits).
 """
 import argparse
+import sys
 import json
 from pathlib import Path
 
@@ -13,6 +14,10 @@ import numpy as np
 import torch
 from PIL import Image
 from torchvision import transforms
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder

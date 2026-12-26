@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import tarfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -75,6 +76,10 @@ def iter_dam_entries(ann_obj):
 def collect_eval_coco_ids(data_root: Path) -> set:
     """Collect COCO image IDs belonging to evaluation splits so training stays strictly leak-free."""
     excl = set()
+    builtin_excl = Path(__file__).resolve().parent / "eval_exclude_coco_ids.json"
+    if builtin_excl.exists():
+        for cid in json.load(open(builtin_excl, encoding="utf-8")):
+            excl.add(int(cid))
     karpathy = data_root / "coco" / "dataset_coco.json"
     if karpathy.exists():
         for im in json.load(open(karpathy, encoding="utf-8")).get("images", []):
@@ -136,7 +141,7 @@ def build_coco_global(coco_root: Path, out_jsonl: Path, exclude_ids: set = None)
     return n
 
 
-def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_inst: int = 80000, seed: int = 42, exclude_ids: set = None) -> int:
+def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_inst: int = 60000, seed: int = 42, exclude_ids: set = None) -> int:
     exclude_ids = exclude_ids or set()
     rng = random.Random(seed)
     records = []
@@ -171,9 +176,9 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
 
     # 2. Native DAM (nvidia/describe-anything-dataset) COCO-backed subsets (LVIS, PACO, COCOStuff)
     coco_dam_specs = [
-        ("dam_lvis", dam_root / "LVIS" / "annotations.json", 180000),
-        ("dam_paco", dam_root / "PACO" / "annotations.json", 75000),
-        ("dam_cocostuff", dam_root / "COCOStuff" / "annotations.json", 35000),
+        ("dam_lvis", dam_root / "LVIS" / "annotations.json", None),
+        ("dam_paco", dam_root / "PACO" / "annotations.json", 20000),
+        ("dam_cocostuff", dam_root / "COCOStuff" / "annotations.json", 10000),
     ]
     for src_name, jp, max_n in coco_dam_specs:
         if not jp.exists():
@@ -201,15 +206,15 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
                 "short_label": short_label,
                 "long_caption": cap,
             })
-        if len(buf) > max_n:
+        if max_n is not None and len(buf) > max_n:
             buf = rng.sample(buf, max_n)
         records.extend(buf)
         print(f"[DAM] {src_name}: selected={len(buf)}")
 
     # 3. Native DAM tar-backed subsets (OpenImages, Mapillary)
     tar_dam_specs = [
-        ("dam_openimages", dam_root / "OpenImages", 85000),
-        ("dam_mapillary", dam_root / "Mapillary", 65000),
+        ("dam_openimages", dam_root / "OpenImages", None),
+        ("dam_mapillary", dam_root / "Mapillary", 6456),
     ]
     for src_name, sub_root, max_n in tar_dam_specs:
         jp = sub_root / "annotations.json"
@@ -219,6 +224,21 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
         avail_tars = {os.path.basename(p): p for p in glob.glob(str(tar_dir / "*.tar"))}
         if not avail_tars:
             continue
+        tar_index = {}
+        for tname, tfp in avail_tars.items():
+            idx_map = {}
+            try:
+                with tarfile.open(tfp, "r") as tf:
+                    for m_info in tf.getmembers():
+                        if m_info.isfile():
+                            base_n = os.path.basename(m_info.name)
+                            stem = Path(base_n).stem
+                            entry = (m_info.name, m_info.offset_data, m_info.size)
+                            idx_map[base_n] = entry
+                            idx_map[stem] = entry
+            except Exception:
+                pass
+            tar_index[tname] = idx_map
         d = json.load(open(jp, encoding="utf-8"))
         buf = []
         for it in iter_dam_entries(d):
@@ -235,16 +255,24 @@ def build_regions(coco_root: Path, dam_root: Path, out_jsonl: Path, max_coco_ins
             if not cap or not m:
                 continue
             cat = str(it.get("category") or "").strip().replace("_", " ").replace("--", " ")
-            buf.append({
+            idx_map = tar_index.get(tf_name, {})
+            hit = idx_map.get(mname) or idx_map.get(Path(mname).stem)
+            if idx_map and hit is None:
+                continue
+            rec = {
                 "source": src_name,
                 "image_path": "",
                 "tar_path": tfp,
-                "tar_member": mname,
+                "tar_member": hit[0] if hit else mname,
                 "mask": m,
                 "short_label": cat,
                 "long_caption": cap,
-            })
-        if len(buf) > max_n:
+            }
+            if hit:
+                rec["tar_offset"] = hit[1]
+                rec["tar_size"] = hit[2]
+            buf.append(rec)
+        if max_n is not None and len(buf) > max_n:
             buf = rng.sample(buf, max_n)
         records.extend(buf)
         print(f"[DAM] {src_name}: selected={len(buf)}")

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Reproducible 8xGPU three-branch training recipe for PixCLIP_B16.pth (EVA02-CLIP-B-16).
-# Objective: L = L_CL + alpha * L_FC + beta * L_LG
+# Objective: L = L_CL + alpha * L_FC + beta * L_LG  (L_FC = L_CL(v_c, e_v), Paper Eq. 3/4/6/7)
 # Usage:
 #   bash scripts/train_b16.sh              # Default training recipe (8 epochs)
 #   bash scripts/train_b16.sh --fast-mode  # Optional fast mode (1 epoch)
@@ -23,6 +23,8 @@ REGION_MANIFEST=${REGION_MANIFEST:-"data/manifests/train_regions.jsonl"}
 TEXT_CACHE_DIR=${TEXT_CACHE_DIR:-"data/text_cache"}
 OUTPUT_DIR=${OUTPUT_DIR:-"outputs/pixclip_b16"}
 NPROC=${NPROC:-8}
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
 
 if [ ! -f "${TEXT_CACHE_DIR}/txt_region_short_cats.npy" ]; then
     torchrun --nproc_per_node="${NPROC}" scripts/extract_text_features.py \
@@ -36,7 +38,7 @@ if [ ! -f "${TEXT_CACHE_DIR}/txt_region_short_phrases.npy" ]; then
 fi
 
 if [ "${FAST_MODE}" -eq 1 ]; then
-    torchrun --nproc_per_node="${NPROC}" train/train_pixclip.py \
+    torchrun --nproc_per_node="${NPROC}" train/train_pixclip_fast.py \
         --fast-mode \
         --model-name EVA02-CLIP-B-16 \
         --img-size 224 \
@@ -87,15 +89,13 @@ else
         --alpha 0.25 \
         --beta 0.25 \
         --rho 0.25 \
-        --w-global 5.0 \
-        --w-short 0.65 \
-        --w-short-fc 0.85 \
+        --w-global 5.5 \
+        --w-short 0.85 \
         --epochs 8 \
         --warmup-steps 800 \
-        --lr 5e-8 \
-        --head-lr-mult 8.0 \
-        --alpha-lr 1.5e-5 \
-        --alpha-bias-mult 256.0 \
+        --lr 6.0e-8 \
+        --head-lr-mult 22.0 \
+        --alpha-lr 1.0e-5 \
         --adaptor-lr 0.0 \
         --wd 0.01 \
         --min-lr-ratio 0.01 \
@@ -103,8 +103,8 @@ else
         --bs-region 128 \
         --k-per-img 8 \
         --phrase-prob 0.55 \
-        --blur-prob 0.0 \
         --crop-scale 1.5 \
+        --zero-dc \
         --log-every 100 \
         --num-workers 4 \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

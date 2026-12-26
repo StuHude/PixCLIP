@@ -6,6 +6,7 @@ Computes Mask-to-Text (M2T) and Text-to-Mask (T2M) Recall@1/5/10 with
 explicit L2 normalization (`normalize=True`).
 """
 import argparse
+import sys
 import json
 from pathlib import Path
 
@@ -14,6 +15,10 @@ import torch
 from PIL import Image
 from pycocotools import mask as mask_util
 from torchvision import transforms
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder

@@ -7,6 +7,7 @@ Evaluates both the standard 5-caption-per-image Karpathy 1K retrieval protocol
 and the 1-caption-per-image protocol (1,000 image-caption pairs).
 """
 import argparse
+import sys
 import csv
 import glob
 import io
@@ -18,6 +19,10 @@ import pyarrow.parquet as pq
 import torch
 from PIL import Image
 from torchvision import transforms
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip import create_model
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder

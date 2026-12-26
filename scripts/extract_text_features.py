@@ -9,6 +9,7 @@ Supports three extraction modes:
   - short-phrases : Opening short phrases from `long_caption` -> `<out-prefix>.npy`, `.texts.json` & `<map-out>`
 """
 import argparse
+import sys
 import json
 import os
 import re
@@ -18,6 +19,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from xiaoclip.llm2vec_encoder import LLM2CLIPTextEncoder
 
